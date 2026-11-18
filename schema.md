@@ -1,0 +1,390 @@
+> This page is generated from the repository file [`docs/schema.md`](https://github.com/OtonashiHorobu/refrain/blob/main/docs/schema.md), which is the source of truth. Edit that file and run `scripts/dev/sync-wiki.sh` to update this page.
+
+# Schema compiler
+
+Refrain describes its data and contracts in two schema languages. RSC describes
+data layouts and registry content; RIDL describes service contracts. The
+`refrain-tools schema gen` command compiles both into headers under
+`sdk/generated/`.
+
+## Sources
+
+| Language | Location | Purpose |
+|---|---|---|
+| RSC | `schema/` | data structs, enums, packets, records, handles |
+| RIDL | `sdk/idl/` | service contracts, events, method metadata |
+
+Both dialects share a parser and a semantic analyzer. A file starts with a
+module, a version and imports:
+
+```ridl
+module refrain::services::world;
+version 1.0.0;
+
+import refrain::core;
+```
+
+## Declarations
+
+| Declaration | Meaning |
+|---|---|
+| `struct` | value type with a fixed layout |
+| `enum` | unsigned integer with named values |
+| `flags` | bit set over an unsigned integer |
+| `record` | data record with a stable identity |
+| `packet` | protocol message with an explicit identifier |
+| `handle` | opaque typed handle |
+| `event` | transient in-process notification |
+| `callback` | C function pointer type for method parameters |
+| `service` | contract with methods and composition metadata |
+| `extension` | optional provider capability attached to one service |
+
+Fields use scalar types (`i8`–`i64`, `u8`–`u64`, `bool`, `f32`, `f64`), or
+`string`, `bytes`, `array<T>`, `slice<T>`, `result<T, E>` and handles. A field
+inherits a default `struct_size` prologue in generated ABI structs.
+`opaque_ptr` and `mut_bytes` are RIDL-only contract primitives: `opaque_ptr`
+is a 64-bit `void *` used for opaque provider tables/references, and
+`mut_bytes` is a writable byte span (`refrain_mut_bytes`) used for host-owned
+allocations. Both are rejected in RSC data schemas.
+
+A `string` field becomes a `refrain_str`, a borrowed view valid for the
+duration of the call. A provider that fills an output struct keeps the backing
+storage alive across the call and the caller copies the value out before it
+returns, so no provider-allocated memory has to cross the boundary or be freed
+by the consumer. The `refrain:world` level projection uses this for
+`level_name`.
+
+A service block declares its version, side, thread affinity, composition mode,
+provided and required services, and capabilities. Composition modes are
+`exclusive` (the default), `instanced`, `chain`, `registry` and `sealed`.
+A `sealed` service is a process-owned host runtime API: the host bootstrap
+registers its only provider, and a gamepack or mod cannot select or replace it
+(for example `refrain:host.core`).
+
+```ridl
+service world : 1.0.0 {
+    side = server;
+    thread = sim;
+    provides = [ "refrain:world" ];
+    requires = [ "refrain:core>=1.0.0" ];
+    capabilities = [ "block-access" ];
+
+    #[thread(sim)] #[can_fail]
+    fn block_at(in block_pos pos) -> u32;
+}
+```
+
+A `callback` declaration defines a C function pointer type
+(`callback job_callback = fn(opaque_ptr userdata) -> void;`). Callbacks are
+method parameters only; their parameters are limited to numeric primitives and
+`opaque_ptr`, and they return `void`, so the C and C++ function pointer
+spellings stay ABI-identical.
+
+Methods may carry attributes such as `#[thread(sim)]`, `#[can_fail]`,
+`#[borrow]`, `#[owned]`, `#[caller_provided]` and `#[hot_path]`. A method
+annotated `#[schedule(interval=N, phase=pre_tick|post_tick)]` must take no
+parameters and return `void` or `result<void, E>`; the generator emits a
+descriptor table that the host scheduler runs on the tick grid.
+
+Events are declared at module scope. Their fields are limited to scalars,
+`string`, `bytes` and `slice<scalar>`. An event annotated `#[batch]` carries
+exactly one `slice<scalar>` field. The generator emits a deterministic layout,
+a stable string id and a trait specialization used for compile-time checks.
+
+The module C header also carries the payload struct a subscriber casts to, its
+`_SIZE`, and a stable `_TYPE` that the host kernel's `event_subscribe` accepts;
+the existing `_ID` stays for the C++ side. A payload is a borrowed notification
+value: it is valid for the duration of the callback and carries no
+`struct_size` of its own, because it is never filled in by the caller. A
+publisher converts field by field, since a C++ `string_view` is not laid out
+like the C `refrain_str` it becomes.
+
+## Extensions
+
+An `extension` declares an optional capability that providers may attach to a
+base service without changing the service's existing method slots:
+
+```ridl
+extension chunk_codec : 1.0.0 {
+    extends = "refrain:net.protocol";
+    capability = "chunk-codec";
+
+    #[thread(worker)] #[can_fail]
+    fn encode_chunk(in chunk_view chunk, out chunk_buffer encoded)
+        -> result<void, protocol_error>;
+}
+
+service net_protocol : 1.1.0 {
+    extensions = [ chunk_codec ];
+    // existing methods remain unchanged
+}
+```
+
+`extends` names the parent service by one of its `provides` entries;
+`capability` is a lowercase label (`[a-z0-9]` followed by `[a-z0-9._-]`, at
+most 64 characters). An extension body accepts `fn` methods with the same
+parameter, return and `result<T, E>` rules as service methods. `#[schedule]`
+is rejected on extension methods: extension vtables have no tick table.
+
+The stable extension id is derived deterministically as
+`<extends>/<name>`; the example above is
+`refrain:net.protocol/chunk_codec`. The id is emitted as a C macro, a C++
+constant and reflection metadata. Extension declarations must be listed by
+their parent service's `extensions` list; a service may list an extension from
+an imported module. Duplicate extension ids and duplicate entries in one
+service's list are errors.
+
+Extension versions are full SemVer 2.0.0 release versions (like service
+versions). Their major and minor components must fit 16 bits because the query
+slot packs the requested minimum as `(major << 16) | minor`. A provider is
+compatible when its major equals the requested major and its minor is at least
+the requested minor; patch is informational. A newer provider minor is
+accepted, a different major or an older minor returns
+`REFRAIN_EXTENSION_VERSION_MISMATCH`.
+
+### Generated ABI
+
+A service that declares `extensions` appends one slot to its vtable, after the
+contract method slots:
+
+```c
+refrain_status (*query_extension)(void *self, refrain_str id,
+                                  uint32_t min_version,
+                                  refrain_extension_ref *out);
+```
+
+The same header defines `refrain_extension_ref` (a `struct_size` prologue,
+the provider version, the stable id, and type-erased `vtable`/`self` pointers)
+together with `REFRAIN_EXTENSION_VERSION(major, minor)` and the status codes
+`REFRAIN_EXTENSION_NOT_FOUND`, `REFRAIN_EXTENSION_VERSION_MISMATCH` and
+`REFRAIN_EXTENSION_INVALID`. Each declared extension also gets a C vtable
+(`<prefix>_vtable` with a leading `uint32_t struct_size`) and metadata macros
+for its id, version, capability and parent. The host initialises
+`ref->struct_size` before calling `query_extension`; a producer that returns a
+different reference size, a mismatched id, an incompatible version or an
+undersized extension vtable is rejected as malformed.
+
+### Provider registration
+
+The generated C++ header contains id-keyed registration helpers. A provider
+builds one binding per extension and forwards the query slot; dispatch,
+version comparison and struct-size validation are generated:
+
+```cpp
+const net_protocol::chunk_codec::vtable codec_table{
+    REFRAIN_SERVICES_NET_PROTOCOL_CHUNK_CODEC_VTABLE_SIZE, &encode_chunk};
+
+const net_protocol::extension_binding bindings[] = {
+    net_protocol::make_extension_binding<net_protocol::chunk_codec>(
+        codec_table, codec_state),
+};
+
+struct my_provider {
+    net_protocol::extension_registry extensions{std::span{bindings}};
+    // base provider state
+};
+
+my_provider state;
+refrain_services_net_protocol_vtable vtable{};
+// fill struct_size, the ABI version words and the service method slots
+vtable.query_extension =
+    &net_protocol::query_extension<my_provider>;
+const net_protocol::provider service{vtable, &state};
+```
+
+Extensions are owned by the base provider: their bindings, vtables and
+`self` pointers must stay valid for the provider's lifetime, and there is no
+independent unload. A missing extension returns `not_found`; a version that
+cannot satisfy the request returns `version_mismatch`; a malformed or
+undersized reference fails closed with `invalid_argument`. The typed binding
+performs these checks once:
+
+```cpp
+const auto codec = service.extension<net_protocol::chunk_codec>();
+if (codec) {
+    refrain::core::chunk_buffer buffer{};
+    const auto encoded = codec->encode_chunk(view, buffer);
+    // ...
+}
+```
+
+`extension<T>()` checks the id, version, reference size and vtable size at
+binding time; subsequent calls dispatch directly through the extension vtable.
+The wrapper works with `-fno-rtti`.
+
+### Compatibility
+
+Services without an `extensions` list keep their exact previous vtable layout
+and generated output, apart from the schema hash in the banner. Adding an
+extension point appends the query slot: bump the service's minor version and
+rebuild providers. Providers built against the older vtable are rejected
+before the slot is called because their `struct_size` is too small.
+
+## Generation
+
+```bash
+build/Release/bin/refrain-tools schema gen
+build/Release/bin/refrain-tools schema gen --check
+```
+
+Generation writes C ABI headers under `sdk/generated/c/`, C++ wrappers under
+`sdk/generated/cpp/`, reflection metadata in
+`sdk/generated/cpp/refrain/reflection.hpp`, runtime schema metadata in
+`sdk/generated/cpp/refrain/metadata.hpp`, and Rust bindings for the sealed host
+contracts in `sdk/generated/rust/refrain_host.rs`. Every file records the schema hash
+of the inputs. `--check` regenerates into a temporary directory and fails when
+the committed output differs.
+
+Generated files are not edited by hand. Change the schema or the emitter in
+`tools/schema/`, then regenerate.
+
+## Versioning
+
+Contracts and mod manifests carry real versions. A service contract and a mod
+manifest follow SemVer 2.0.0: a breaking change bumps the major, an added
+vtable slot or an appended struct field bumps the minor, and a fix bumps the
+patch. A version never decreases, and a released number is never reused for
+different content.
+
+New services also start at `1.0.0`. The emitted ABI major is the contract
+major. Every provider table starts with the 4 x `uint32_t` ABI header
+(`struct_size`, `abi_major`, `abi_minor`, `abi_patch`), and a provider must
+declare the major it was built against: the host verifies the declaration
+against the header before it dispatches the table, and an undeclared (zero)
+major or a mismatch is refused. There is no unchecked provider table.
+
+An additive method appends one slot to the vtable and bumps the service minor
+version: `refrain:world` moved from `1.0.0` to `1.1.0` when it gained the
+read-only `level()` projection, and to `1.2.0` when it gained the storage
+compression settings, while every existing slot kept its offset. `refrain:sim`
+moved from `1.0.0` to `1.1.0` when it gained the player projection and the
+connection-addressed player calls. The table records its full length in
+`struct_size`, so a consumer can reject a provider built against the older
+layout with a version error before dispatching the new slot.
+
+A bulk read whose records carry borrowed strings is expressed as a count plus
+an indexed accessor, not as a packed buffer or a per-record provider callback.
+A packed buffer needs either a size the consumer guesses or an allocation the
+provider owns, and it still needs a second layout for the strings; a callback
+puts provider code on the runtime's stack for a read the runtime already
+batches once per tick. `refrain:sim` 1.1.0 exposes the player table that way:
+`player_count()` plus `player_at(index)`, enumerated in ascending entity id
+order, which is the order the state hash covers. Each record's name and profile
+uuid are borrowed for the call, exactly like the level projection's level name.
+
+A configuration struct grows the same way: `refrain:runtime` 2.1.0 appends the
+host configuration directory to `runtime_config` so the provider can read the
+mod management policy and its hot lifecycle gates, and the struct-size prologue
+rejects a provider built against the older layout before its `run` is called.
+`refrain:mod.loader` moved from `1.1.0` to `1.2.0` when
+`mod_loader_capabilities` appended `provider`, the mod package that provides
+the loader. A host-owned loader built against the older layout keeps working
+because the table records its struct size and the field defaults to empty,
+while a package-provided loader must report the mod that registered it.
+
+An appended slot may be optional: a provider that does not implement the
+operation leaves the slot empty (a null function pointer), which declares that
+the operation does not apply to it. The consumer decides what absence means.
+The runtime cannot boot without the level projection and refuses a composition
+that does not answer it, while a provider that stores no zstd data simply has
+no compression settings to configure, so the runtime reports the skipped
+setting and continues. An error returned through a non-empty slot is a real
+failure, never a way to say the operation does not apply.
+
+The ABI major version must match between a provider and its consumer and only
+changes for an incompatible layout or calling change; the minor and patch carry
+additive and compatible evolution. Sealed host contracts follow the same rule.
+`refrain:host.core` moved from `1.0.0` to `1.1.0` when it gained the
+generation-stamped provider handle: `provider_handle` appends a struct,
+`query_service_handle` and `validate_handle` append vtable slots, and
+`host_error` appends `stale`. Every existing slot, field and enum value keeps
+its offset or number, so a provider built against `1.0.0` keeps its `version`,
+`log` and registry calls; a consumer that needs the new path checks the table's
+`struct_size` and minor. The sealed host tables themselves stay process-lifetime:
+a sealed handle carries generation zero and never needs validation, and only an
+ordinary service returns a replaceable generation.
+
+On-disk formats keep a monotonic integer format version. A breaking layout
+change bumps it and either migrates older data or refuses it with the supported
+versions named. The schema hash identifies the build; it is not a version.
+
+The RWF chunk record evolves by appending fields at the end of its field set.
+An absent field decodes to a conservative default, so a record written before
+the field existed stays readable without a version bump; the field-set version
+moves only when an older record cannot be read as the current layout. The
+light-correct flag and the light-table fingerprint were added that way: a record
+without the flag reads as "light not correct", and a record without the
+fingerprint reads as "unknown table", so the loader relights the column instead
+of trusting arrays the record does not describe or arrays another content
+version produced.
+
+### Version record
+
+| Contract | Version | Composition |
+|---|---|---|
+| `refrain:data.packs` | 1.0.0 | exclusive |
+| `refrain:mod.loader` | 1.2.0 | instanced |
+| `refrain:script.host` | 1.1.0 | sealed |
+| `refrain:net.protocol` | 2.1.0 | instanced |
+| `refrain:net.session` | 1.0.0 | exclusive |
+| `refrain:net.translator` | 1.0.0 | exclusive |
+| `refrain:permissions` | 1.0.0 | chain |
+| `refrain:runtime` | 2.1.0 | exclusive |
+| `refrain:session.lifecycle` | 1.0.0 | instanced |
+| `refrain:session.status` | 1.0.0 | instanced |
+| `refrain:session.tab` | 1.0.0 | instanced |
+| `refrain:sim` | 1.1.0 | exclusive |
+| `refrain:storage` | 1.0.0 | exclusive |
+| `refrain:transport` | 1.0.0 | instanced |
+| `refrain:worldgen` | 1.0.0 | exclusive |
+| `refrain:world.migration` | 1.0.0 | exclusive |
+| `refrain:world` | 1.2.0 | exclusive |
+| `refrain:host.core` | 1.1.0 | sealed |
+| `refrain:host.kernel` | 1.0.0 | sealed |
+| `refrain:host.metadata` | 1.0.0 | sealed |
+| `refrain:host.platform` | 1.0.0 | sealed |
+
+The shared primitives module `refrain:core` is at 1.0.0; it declares no
+service, so it has no composition mode.
+
+`refrain:permissions` is the first contract with `composition = chain`. Its
+gamepack binding names a `base` provider (the built-in default resolver) and may
+name `wrappers`; the wrappers are consulted before the base and answer
+`not_handled` for the nodes they do not own, so a deployment can extend the
+policy without replacing the base. A wrapper is registered as a candidate just
+like a chain link, and the base is the active default instance.
+
+`refrain:mod.loader` is the loader contract: one provider instance per loader
+id, addressed by the instance name. It started at `1.0.0` because no earlier
+service described loader execution and moved to `1.1.0` when it gained the
+explicit uninstall reason and staged-reload semantics; the existing slots keep
+their offsets. Its capabilities struct
+starts with `struct_size`, and its error enum starts at one so a failed
+`validate`/`load`/`unload`/`reload` never collides with `REFRAIN_STATUS_OK`.
+The unload semantics enum is `u8` because it is a small closed set carried in
+the fixed capabilities struct.
+
+`refrain:script.host` is the execution counterpart of the loader contract: the
+host bootstrap registers one sealed instance that invokes an exported guest
+callback by its instance handle, under per-call instruction and wall-clock
+budgets, and quarantines an instance whose call traps. The call request names
+the loader that owns the handle, because instance handles are loader-local;
+version 1.1.0 appended that field to `script_call_request` and a script host
+refuses a request naming a loader it does not serve. It is a separate service
+because loading and calling evolve independently: the loader contract describes
+composition-time lifecycle (`validate`, `load`, `unload`, `reload`) that every
+loader implements, while guest execution exists only for sandboxed script
+runtimes and adds its own budgets, error codes and quarantine state. Its
+`script_error` enum starts at one like the loader's, and it owns no provider
+table or handle beyond the loader's own instance handle. A callback name is a
+bounded identifier and the argument payload is a bounded byte view, so the
+contract cannot carry a host handle or a vtable across the boundary. Appending
+imports or callbacks to the guest surface bumps the script host's minor version;
+changing the call method or its request layout bumps the major version.
+
+## See also
+
+- [Architecture](architecture) for the layer boundaries and the contract
+  model these generated headers implement.
+- [Mods and gamepacks](modding) for how a provider implements a service and
+  is selected by a gamepack.
